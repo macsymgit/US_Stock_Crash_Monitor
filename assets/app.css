@@ -45,7 +45,7 @@ div[class*="st-key-panel-"] { border-color: var(--crash-line); border-radius: 12
 .risk-number { font-family: Bahnschrift, sans-serif; font-size: 56px; font-weight: 500; line-height: 1.15; letter-spacing: -2px; color: var(--crash-ink); font-variant-numeric: tabular-nums; }
 .risk-number small { color: var(--crash-muted); font-size: 16px; margin-left: 8px; letter-spacing: 0; }
 .risk-band { font-size: 12px; margin: 8px 0 12px; }
-.risk-track { position: relative; height: 5px; border-radius: 3px; background: linear-gradient(to right, #99c8ba 0%, #99c8ba 60%, #d4b37b 60%, #d4b37b 80%, #dba2aa 80%, #dba2aa 100%); margin: 13px 0; }
+.risk-track { position: relative; height: 5px; border-radius: 3px; background: linear-gradient(to right, #99c8ba 0%, #99c8ba 45%, #d4b37b 45%, #d4b37b 65%, #dba2aa 65%, #dba2aa 100%); margin: 13px 0; }
 .risk-track i { position: absolute; width: 2px; height: 12px; background: var(--crash-ink); top: -3px; }
 .summary-note { font-size: 11px; color: var(--crash-muted); margin-bottom: 0; }
 .driver-title { font-size: 22px; color: var(--crash-ink); margin-top: 20px; font-weight: 500; }

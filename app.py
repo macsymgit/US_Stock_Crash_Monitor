@@ -1,4 +1,4 @@
-"""VOO风险研究面板：浅色界面、明确的数据质量、可复核的六因子评分。"""
+"""VOO风险研究面板：浅色界面、明确的数据质量、可复核的双轴六因子 v2.0 评分。"""
 
 import os
 from html import escape
@@ -57,7 +57,7 @@ page = st.sidebar.radio(
     format_func=lambda value: f"{views.index(value) + 1:02d}  {value}",
 )
 st.sidebar.markdown(
-    '<div class="sidebar-model">MODEL / V1.4<br>六因子规则模型<br>只监测VOO · 标普500</div>',
+    '<div class="sidebar-model">MODEL / V2.0<br>双轴六因子模型 / 长期定投<br>只监测VOO · 标普500</div>',
     unsafe_allow_html=True,
 )
 st.sidebar.link_button("GitHub 项目 ↗", GITHUB_URL, width="stretch")
@@ -105,10 +105,13 @@ with settings_popover:
             "启用数据自动获取", value=True, help="关闭后仅下载VOO行情，宏观与情绪指标使用手动输入"
         )
         fred_key = st.text_input(
-            "FRED API Key（可选）",
+            "FRED API Key（强烈推荐）",
             value=os.environ.get("FRED_API_KEY", ""),
             type="password",
-            help="用于信用利差历史和美债备用数据。",
+            help=(
+                "完整模式建议配置：获取 BAA10Y 40年历史与63日变化、近18个月 T10Y2Y 倒挂记忆"
+                "及 ^W5000/GDP 估值备用；未配置时使用仓库内置 baseline_history.json 锚定分位与基线。"
+            ),
         )
         st.markdown("[申请FRED key](https://fred.stlouisfed.org/docs/api/api_key.html)")
         proxy = st.text_input("HTTP代理地址", placeholder="http://127.0.0.1:7890").strip()
@@ -129,7 +132,7 @@ with st.spinner("正在获取VOO行情与风险指标…"):
 INPUTS = {
     "buffett": ("巴菲特指标", 180.0, "%", ".1f", 1.0),
     "shiller": ("席勒市盈率", 40.0, "", ".1f", 0.1),
-    "credit": ("信用利差", 3.0, "%", ".2f", 0.05),
+    "credit": ("信用利差 (BAA10Y)", 2.1, "%", ".2f", 0.05),
     "us2y": ("2年期收益率", 4.2, "%", ".2f", 0.01),
     "us10y": ("10年期收益率", 4.0, "%", ".2f", 0.01),
     "fear_greed": ("恐慌贪婪指数", 45.0, "", ".0f", 1.0),
@@ -166,21 +169,57 @@ frame = market.get("df")
 factor_inputs = {
     "buffett": selected["buffett"],
     "shiller": selected["shiller"],
-    "hy_oas": selected["credit"],
+    "baa10y": selected["credit"],
     "us_10y": selected["us10y"],
     "us_2y": selected["us2y"],
     "price": None if is_mock else market.get("price"),
     "sma200": None if is_mock else market.get("sma200"),
     "fear": selected["fear_greed"],
 }
-hy_history = auto.get("credit", {}).get("history")
-score, details = risk_model.calculate_risk(factor_inputs, user_weights, hy_history=hy_history)
+credit_history = None if "credit" in manual_sources else auto.get("credit", {}).get("history")
+credit_change_63d = (
+    None if "credit" in manual_sources else auto.get("credit", {}).get("change_63d")
+)
+yield_inverted_18m = (
+    None
+    if ("us10y" in manual_sources or "us2y" in manual_sources)
+    else auto.get("yield_history", {}).get("inverted_within_18m")
+)
+score, details = risk_model.calculate_risk(
+    factor_inputs,
+    user_weights,
+    credit_history=credit_history,
+    credit_change_63d=credit_change_63d,
+    yield_inverted_18m=yield_inverted_18m,
+)
 meta = details["_meta"]
 provisional = is_mock or bool(manual_sources) or meta["coverage"] < 0.999999
 credit_method = (
-    "percentile" if len(risk_model.credit_history_values(hy_history)) > 20 else "absolute"
+    "baa10y_expanding"
+    if len(risk_model.credit_history_values(credit_history)) > 20
+    else "baa10y_baseline"
 )
 profile = risk_history.scoring_profile(user_weights, credit_method)
+
+label_map = [
+    ("market", "VOO行情"),
+    ("us10y", "10Y收益率"),
+    ("us2y", "2Y收益率"),
+    ("buffett", "巴菲特指标"),
+    ("shiller", "席勒市盈率"),
+    ("credit", "信用利差 (BAA10Y)"),
+    ("fear_greed", "恐慌贪婪"),
+]
+ok_count = sum(bool(auto.get(k, {}).get("ok")) for k, _ in label_map)
+
+
+def source_staleness(key, item):
+    if key in manual_sources or not item.get("ok"):
+        return False, None
+    if key == "market" and is_mock:
+        return False, None
+    return dfetch.check_staleness(item, dfetch.STALENESS_DAYS.get(key, 7))
+
 
 if sum(user_weights.values()) == 0:
     st.info("所有权重均为0，已使用默认权重。下方显示实际生效的权重。")
@@ -190,8 +229,22 @@ if is_mock:
 if meta["missing_factors"]:
     names = "、".join(risk_model.FACTOR_META[k]["name"] for k in meta["missing_factors"])
     quality_notes.append(f"指标不完整：缺少 {names}，覆盖原始权重的 {meta['coverage']:.0%}")
+stale_items = []
+for key, name in label_map:
+    is_stale, age_days = source_staleness(key, auto.get(key, {}))
+    if is_stale:
+        stale_items.append(f"{name}({age_days}天)")
+if stale_items:
+    quality_notes.append(f"部分数据观测超期：{'、'.join(stale_items)}")
 if quality_notes:
-    st.warning("；".join(quality_notes) + "。当前参考评分不写入正式历史。")
+    suffix = "。当前参考评分不写入正式历史。" if provisional else "。"
+    st.warning("；".join(quality_notes) + suffix)
+if meta["core_missing"]:
+    core_names = "、".join(risk_model.FACTOR_META[k]["name"] for k in meta["core_missing"])
+    st.warning(
+        f"核心压力因子缺失（{core_names}）：已禁用压力托底，缺失权重向中性先验 "
+        f"{risk_model.NEUTRAL_PRIOR:.0f} 阻尼收敛而非完全放大。"
+    )
 if manual_sources:
     st.info("包含手动校准值：当前为手动情景评分，不写入正式历史。")
 if score is None:
@@ -203,17 +256,6 @@ if not provisional and score is not None:
         )
     except (OSError, ValueError) as error:
         st.warning(f"风险历史保存失败：{error}")
-
-label_map = [
-    ("market", "VOO行情"),
-    ("us10y", "10Y收益率"),
-    ("us2y", "2Y收益率"),
-    ("buffett", "巴菲特指标"),
-    ("shiller", "席勒市盈率"),
-    ("credit", "信用利差"),
-    ("fear_greed", "恐慌贪婪"),
-]
-ok_count = sum(bool(auto.get(k, {}).get("ok")) for k, _ in label_map)
 
 
 def factor_table():
@@ -237,23 +279,66 @@ def show_sources():
     rows = []
     for key, name in label_map:
         item = auto.get(key, {})
-        state = "手动覆盖" if key in manual_sources else "自动可用" if item.get("ok") else "缺失"
-        if key == "market" and is_mock:
+        is_stale, age_days = source_staleness(key, item)
+        is_fallback = bool(item.get("ok") and item.get("is_fallback"))
+        if key in manual_sources:
+            state = "手动覆盖"
+        elif key == "market" and is_mock:
             state = "模拟行情"
+        elif item.get("ok"):
+            if is_fallback and is_stale:
+                state = f"备用/超期 ({age_days}天)"
+            elif is_fallback:
+                state = "备用可用"
+            elif is_stale:
+                state = f"超期 ({age_days}天)"
+            else:
+                state = "自动可用"
+        else:
+            state = "缺失"
+
+        notes = []
+        if item.get("error"):
+            notes.append(str(item["error"]))
+        if is_fallback:
+            notes.append("自动降级备用源")
+        if is_stale:
+            notes.append(f"超期 ({age_days}天，阈值{dfetch.STALENESS_DAYS.get(key, 7)}天)")
+
         rows.append(
             {
                 "指标": name,
                 "状态": state,
                 "来源": item.get("source", "—"),
-                "观测时间": str(item.get("as_of", "见来源说明")),
-                "说明": item.get("error", ""),
+                "观测时间": str(item.get("as_of") or "—"),
+                "说明": "；".join(notes),
             }
         )
     st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+    if auto.get("hy_oas_ref", {}).get("ok"):
+        item = auto["hy_oas_ref"]
+        as_of_part = f" · 观测 {item['as_of']}" if item.get("as_of") else ""
+        st.caption(
+            f"高收益债利差（3年 HY OAS，仅参考不参与评分）：{item['value']:.2f}%{as_of_part} · "
+            f"{item.get('source', '')}"
+        )
     if auto.get("buffett_proxy", {}).get("ok"):
         item = auto["buffett_proxy"]
+        as_of_part = f" · 观测 {item['as_of']}" if item.get("as_of") else ""
         st.caption(
-            f"FRED代理比值 {item['value']:.1f}% · {item['source']}。口径不同，未纳入巴菲特评分。"
+            f"FRED代理比值 {item['value']:.1f}%{as_of_part} · {item.get('source', '')}。"
+            "口径不同，未纳入巴菲特评分。"
+        )
+    yh = auto.get("yield_history", {})
+    if yh.get("ok") and yh.get("inverted_within_18m") is not None:
+        inv_text = "近18个月曾倒挂" if yh["inverted_within_18m"] else "近18个月未倒挂"
+        last_inv = (
+            f"（最近倒挂 {yh['last_inverted_date']}）" if yh.get("last_inverted_date") else ""
+        )
+        fallback_tag = " · 备用基线" if yh.get("is_fallback") else ""
+        st.caption(
+            f"美债10Y-2Y倒挂记忆：{inv_text}{last_inv} · 观测 {yh.get('as_of') or '—'} · "
+            f"{yh.get('source', '')}{fallback_tag}"
         )
     st.caption(
         "来源状态与生效权重覆盖率不同：手动覆盖可补齐因子，但不会变成自动数据。"
@@ -269,12 +354,19 @@ elif page == "因子拆解":
     with st.container(border=True, key="panel-factors"):
         st.subheader("读数、权重与贡献")
         st.dataframe(factor_table(), hide_index=True, width="stretch")
-        st.caption("贡献分采用生效权重；缺失的启用因子会退出当前计算，已禁用因子不触发警报。")
+        st.caption(
+            "贡献分采用生效权重；趋势与情绪拆分为过热/破位与贪婪/恐慌半轴分别计入脆弱度与压力轴，"
+            "缺失因子按 50% 向中性先验 35 阻尼收敛。"
+        )
     with st.expander("评分口径与边界"):
         st.markdown(
-            "估值与情绪因子偏向识别过热。负乖离和恐慌可能发生在下跌中，低分不能证明安全。"
-            "信用利差在历史足够时采用分位数，其余因子仍使用经验阈值。"
-            "当期平坦利差不能证明此前曾发生倒挂。"
+            "- **双轴与区间**：输出单一 0–100 总分，内部按脆弱度（过热，默认 40%）与危机压力（默认 60%）双轴合成；"
+            f"区间为 `<{risk_model.WARNING_SCORE}` 较低评分、`{risk_model.WARNING_SCORE}–<{risk_model.HIGH_RISK_SCORE}` "
+            f"风险累积、`≥{risk_model.HIGH_RISK_SCORE}` 高风险，面向长期定投。\n"
+            "- **连续评分与信用锚点**：所有因子采用连续分段线性映射。信用利差优先采用 FRED `BAA10Y` 40 年扩展历史分位并融合 63 日扩阔速度；"
+            "无完整历史时使用仓库内置 `baseline_history.json` 离线锚点。\n"
+            "- **倒挂记忆与托底边界**：美债 10Y-2Y 结合近 18 个月 `T10Y2Y` 倒挂记忆区分「倒挂后解挂」与无倒挂平坦曲线；"
+            "仅危机压力轴在信用在场且覆盖率 ≥50% 时触发托底，估值与情绪不触发托底，低分不代表市场安全。"
         )
 else:
     score_col, quality_col, driver_col = st.columns([1.15, 1, 1])
@@ -290,7 +382,8 @@ else:
         st.markdown(
             f'<div class="risk-label">{label}<span class="status-pill" style="color:{color}">{band}</span></div>'
             f'<div class="risk-number">{value}<small>/ 100</small></div>{marker}'
-            '<div class="scale-labels"><span>较低评分</span><span>60</span><span>80</span><span>高风险</span></div>'
+            f'<div class="scale-labels"><span>较低评分</span><span>{risk_model.WARNING_SCORE}</span>'
+            f'<span>{risk_model.HIGH_RISK_SCORE}</span><span>高风险</span></div>'
             '<p class="summary-note">规则风险信号，不是崩盘概率。</p>',
             unsafe_allow_html=True,
         )
@@ -305,7 +398,7 @@ else:
     with driver_col, st.container(border=True, key="panel-driver"):
         st.caption("当前主要驱动")
         st.markdown(
-            f'<div class="driver-title">{escape(meta.get("max_factor", "等待数据"))}</div>',
+            f'<div class="driver-title">{escape(meta.get("max_factor") or "等待数据")}</div>',
             unsafe_allow_html=True,
         )
         st.caption(
@@ -313,20 +406,18 @@ else:
             if score is not None
             else "尚无有效因子"
         )
-        st.caption(
-            f"共振：{meta['extreme_count']}个极端因子"
-            if meta.get("resonance")
-            else "未触发多因子共振"
-        )
+        frag_text = "—" if meta["fragility_score"] is None else f"{meta['fragility_score']:.1f}"
+        stress_text = "—" if meta["stress_score"] is None else f"{meta['stress_score']:.1f}"
+        st.caption(f"脆弱度（过热） {frag_text} · 危机压力 {stress_text}")
+        if yield_inverted_18m is True:
+            st.caption("18个月倒挂记忆：曾发生倒挂")
+        elif yield_inverted_18m is False:
+            st.caption("18个月倒挂记忆：未发生倒挂")
 
-    if meta.get("resonance"):
-        st.error(
-            f"共振警报：{meta['extreme_count']}个已启用因子进入模型极端区，额外加分{meta['boost']}。"
-        )
-    if score is not None and meta.get("max_score", 0) >= 80:
-        st.caption(
-            f"单因子红线：{meta['max_factor']}风险分{meta['max_score']:.0f}，"
-            f"模型总分下限{meta['redline_floor']:.1f}。"
+    if meta["stress_floor_adjustment"] > 0:
+        st.info(
+            f"危机压力托底：压力轴 {meta['stress_score']:.1f}，总分下限 {meta['stress_floor']:.1f}"
+            "（估值与情绪不触发托底）"
         )
 
     price_section, contribution_section = st.columns([1.9, 1])
@@ -376,16 +467,22 @@ else:
             for key, factor in risk_model.FACTOR_META.items():
                 value = meta["contributions"].get(key, 0)
                 risk = details[key][0]
-                color = AMBER if risk is not None and risk >= 80 else MINT
+                color = AMBER if risk is not None and risk >= risk_model.HIGH_RISK_SCORE else MINT
                 rows.append(
                     f'<div class="contribution-row"><div><span>{factor["name"]}</span>'
                     f'<span>{value:.1f}</span></div><div class="contribution-track">'
                     f'<i style="width:{min(100, value / 35 * 100):.2f}%;background:{color}"></i></div></div>'
                 )
             st.markdown("".join(rows), unsafe_allow_html=True)
+            damping_note = (
+                f"（含缺失阻尼 {meta['missing_anchor_adjustment']:.1f}）"
+                if meta["missing_anchor_adjustment"] > 0.05
+                else ""
+            )
             st.caption(
-                f"加权 {meta['weighted']:.1f} + 托底 {meta['redline_adjustment']:.1f} "
-                f"+ 共振 {meta['boost']} - 封顶 {meta['cap_adjustment']:.1f} = {score:.1f}（四舍五入）"
+                f"加权 {meta['weighted']:.1f}{damping_note} "
+                f"+ 压力托底 {meta['stress_floor_adjustment']:.1f} "
+                f"- 封顶 {meta['cap_adjustment']:.1f} = {score:.1f}（四舍五入）"
             )
 
     trend_section, scenario_section = st.columns([1.5, 1])
@@ -408,8 +505,8 @@ else:
             )
             style_chart(figure, 260)
             figure.update_yaxes(range=[0, 100])
-            figure.add_hline(y=60, line_color=AMBER, line_dash="dot")
-            figure.add_hline(y=80, line_color=RED, line_dash="dot")
+            figure.add_hline(y=risk_model.WARNING_SCORE, line_color=AMBER, line_dash="dot")
+            figure.add_hline(y=risk_model.HIGH_RISK_SCORE, line_color=RED, line_dash="dot")
             st.plotly_chart(figure, width="stretch", key="trend_chart")
         else:
             st.caption(
@@ -419,22 +516,35 @@ else:
     with scenario_section, st.container(border=True, key="panel-insights"):
         st.subheader("读懂这一次评分")
         st.markdown(
-            "- 先确认观测日期与覆盖率，再理解风险读数。\n"
-            "- 信用压力与估值过热是不同的信号维度。\n"
-            "- 恐慌和负乖离可能发生在下跌中，低分不等于安全。"
+            "- 单一 0–100 总分由**脆弱度（过热，40%）**与**危机压力（60%）**双轴合成；45 / 65 档位面向长期定投。\n"
+            "- 信用利差融合 40 年 `BAA10Y` 历史分位与 63 日扩阔速度；美债结合 18 个月倒挂记忆识别解挂压力。\n"
+            "- 仅危机压力轴可触发托底；核心压力缺失时向中性先验 35 阻尼收敛，低分不代表安全。"
         )
         scenario_expander = st.expander("近似历史情景对比", expanded=False)
     with scenario_expander:
-        st.caption("相同权重与可用因子；信用统一采用绝对阈值。含构造参数，不是回测。")
+        st.caption(
+            "相同权重与可用因子；信用统一采用 40 年基线分位锚点（baseline_history.json）。含构造参数，不是回测。"
+        )
         if score is not None:
-            current, _ = risk_model.calculate_risk(factor_inputs, user_weights)
-            values, names = [current], ["当前 · 绝对阈值"]
+            current, _ = risk_model.calculate_risk(
+                factor_inputs,
+                user_weights,
+                credit_history=None,
+                credit_change_63d=credit_change_63d,
+                yield_inverted_18m=yield_inverted_18m,
+            )
+            values, names = [current], ["当前 · 40年基线锚点"]
             for name, original in risk_model.HISTORICAL_SCENARIOS.items():
                 inputs = dict(original)
                 for key in meta["missing_factors"]:
                     for input_key in risk_model.FACTOR_META[key]["inputs"]:
                         inputs[input_key] = None
-                value, _ = risk_model.calculate_risk(inputs, user_weights)
+                    if key == "credit":
+                        inputs["hy_oas"] = None
+                        inputs["credit_change_63d"] = None
+                    if key == "yield":
+                        inputs["yield_inverted_18m"] = None
+                value, _ = risk_model.calculate_risk(inputs, user_weights, credit_history=None)
                 values.append(value)
                 names.append(name.split(" ")[0] + " 情景")
             figure = go.Figure(
@@ -458,7 +568,7 @@ else:
         show_sources()
 
 st.markdown(
-    '<div class="footer-note">US STOCK CRASH MONITOR · V1.4 · VOO ONLY<br>'
+    '<div class="footer-note">US STOCK CRASH MONITOR · V2.0 · 双轴六因子模型 / 长期定投 · VOO ONLY<br>'
     "模型衡量规则风险信号。历史情景不是回测，较低评分不代表市场安全。</div>",
     unsafe_allow_html=True,
 )
