@@ -18,8 +18,10 @@ import math
 from pathlib import Path
 
 MODEL_VERSION = "2.0"
-WARNING_SCORE = 45
-HIGH_RISK_SCORE = 65
+WARNING_SCORE = 60
+HIGH_RISK_SCORE = 80
+RAW_WARNING_SCORE = 45.0
+RAW_HIGH_RISK_SCORE = 65.0
 NEUTRAL_PRIOR = 35.0
 BASELINE_FILE = Path(__file__).with_name("baseline_history.json")
 CORE_FACTORS = ("credit",)
@@ -117,6 +119,16 @@ def normalize_weights(weights):
     if total == 0:
         return dict(DEFAULT_WEIGHTS)
     return {k: v / total for k, v in values.items()}
+
+
+def calibrate_score(raw_score: float) -> float:
+    """单调分段线性标尺映射：将内部 45/65 校准档位无损映射至 60/80 展示标尺。"""
+    val = _finite(raw_score, "原始风险分", 0.0, 100.0)
+    return _piecewise(
+        val,
+        [0.0, RAW_WARNING_SCORE, RAW_HIGH_RISK_SCORE, 100.0],
+        [0.0, float(WARNING_SCORE), float(HIGH_RISK_SCORE), 100.0],
+    )
 
 
 def risk_band(score):
@@ -434,6 +446,7 @@ def calculate_risk(
             "effective_weights": dict.fromkeys(FACTOR_META, 0.0),
             "contributions": {},
             "weighted": 0.0,
+            "raw_score": 0.0,
             "fragility_score": None,
             "stress_score": None,
             "fragility_coverage": 0.0,
@@ -443,6 +456,7 @@ def calculate_risk(
             "stress_floor_adjustment": 0.0,
             "missing_anchor_adjustment": 0.0,
             "cap_adjustment": 0.0,
+            "calibration_adjustment": 0.0,
             "max_factor": None,
             "max_score": 0.0,
             "max_factor_key": None,
@@ -513,7 +527,9 @@ def calculate_risk(
     raw_final = max(weighted, stress_floor)
     stress_floor_adjustment = max(0.0, stress_floor - weighted)
     cap_adjustment = max(0.0, raw_final - 100.0)
-    final = min(100.0, raw_final)
+    raw_clamped = min(100.0, raw_final)
+    calibrated = calibrate_score(raw_clamped)
+    calibration_adjustment = calibrated - raw_clamped
 
     max_factor_key = max(factor_scores, key=factor_scores.get)
     max_score = factor_scores[max_factor_key]
@@ -525,6 +541,7 @@ def calculate_risk(
         "effective_weights": effective,
         "contributions": contributions,
         "weighted": round(weighted, 1),
+        "raw_score": round(raw_clamped, 1),
         "fragility_score": round(frag_score, 1) if frag_score is not None else None,
         "stress_score": round(stress_score, 1) if stress_score is not None else None,
         "fragility_coverage": round(frag_cov, 6),
@@ -534,12 +551,13 @@ def calculate_risk(
         "stress_floor_adjustment": stress_floor_adjustment,
         "missing_anchor_adjustment": missing_anchor_adjustment,
         "cap_adjustment": cap_adjustment,
+        "calibration_adjustment": calibration_adjustment,
         "max_factor": FACTOR_META[max_factor_key]["name"],
         "max_score": max_score,
         "max_factor_key": max_factor_key,
         "credit_series": resolved_series if "credit" in factor_scores else None,
     }
-    return round(final, 1), details
+    return round(calibrated, 1), details
 
 
 # 近似情景参数，含构造价格和情绪值；用于压力对比，不是历史回测数据。

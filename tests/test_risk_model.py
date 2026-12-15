@@ -23,10 +23,10 @@ def baseline_inputs():
     "score,band,color",
     [
         (0.0, "较低评分", "#187C68"),
-        (44.9, "较低评分", "#187C68"),
-        (45.0, "风险累积", "#A36B22"),
-        (64.9, "风险累积", "#A36B22"),
-        (65.0, "高风险", "#BD4C57"),
+        (59.9, "较低评分", "#187C68"),
+        (60.0, "风险累积", "#A36B22"),
+        (79.9, "风险累积", "#A36B22"),
+        (80.0, "高风险", "#BD4C57"),
         (100.0, "高风险", "#BD4C57"),
     ],
 )
@@ -36,11 +36,20 @@ def test_v2_risk_band_boundaries(score, band, color):
 
 def test_default_weights_and_model_constants():
     assert model.MODEL_VERSION == "2.0"
-    assert model.WARNING_SCORE == 45
-    assert model.HIGH_RISK_SCORE == 65
+    assert model.WARNING_SCORE == 60
+    assert model.HIGH_RISK_SCORE == 80
     assert sum(model.DEFAULT_WEIGHTS.values()) == pytest.approx(1.0)
     assert all(round(w * 100) % 5 == 0 for w in model.DEFAULT_WEIGHTS.values())
     assert model.DEFAULT_WEIGHTS["buffett"] + model.DEFAULT_WEIGHTS["shiller"] == pytest.approx(0.25)
+
+
+def test_monotonic_score_calibration_maps_45_65_to_60_80():
+    assert model.calibrate_score(0.0) == pytest.approx(0.0)
+    assert model.calibrate_score(45.0) == pytest.approx(60.0)
+    assert model.calibrate_score(65.0) == pytest.approx(80.0)
+    assert model.calibrate_score(100.0) == pytest.approx(100.0)
+    grid = [model.calibrate_score(float(x)) for x in range(101)]
+    assert all(a < b for a, b in zip(grid, grid[1:]))
 
 
 def test_continuous_boundary_smoothness_eliminates_cliffs(baseline_inputs):
@@ -267,13 +276,14 @@ def test_contribution_arithmetic_invariant_and_legacy_hy_oas(baseline_inputs):
     for inp, w, kwargs in cases:
         score, details = model.calculate_risk(inp, w, **kwargs)
         meta = details["_meta"]
-        reconstructed = (
+        reconstructed_raw = (
             sum(meta["contributions"].values())
             + meta["missing_anchor_adjustment"]
             + meta["stress_floor_adjustment"]
             - meta["cap_adjustment"]
         )
-        assert reconstructed == pytest.approx(score, abs=0.1)
+        assert reconstructed_raw == pytest.approx(meta["raw_score"], abs=0.1)
+        assert reconstructed_raw + meta["calibration_adjustment"] == pytest.approx(score, abs=0.1)
 
     # Legacy hy_oas input routes to HY OAS anchor cleanly.
     legacy = {k: v for k, v in baseline_inputs.items() if k != "baa10y"} | {"hy_oas": 5.7}
@@ -285,8 +295,9 @@ def test_contribution_arithmetic_invariant_and_legacy_hy_oas(baseline_inputs):
 def test_disabled_factors_empty_inputs_and_invalid_weights(baseline_inputs):
     score, details = model.calculate_risk(baseline_inputs, {"buffett": 1.0})
     meta = details["_meta"]
-    assert score == details["buffett"][0]
-    assert meta["fragility_score"] == score
+    assert meta["raw_score"] == details["buffett"][0]
+    assert score == pytest.approx(round(model.calibrate_score(details["buffett"][0]), 1), abs=0.1)
+    assert meta["fragility_score"] == details["buffett"][0]
     assert meta["stress_score"] is None
     assert meta["stress_floor"] == 0.0
 
@@ -308,7 +319,7 @@ def test_historical_scenarios_v2_fields_and_ordering():
         assert "yield_inverted_18m" in scenario
         score, details = model.calculate_risk(scenario, model.DEFAULT_WEIGHTS)
         assert score is not None
-        assert 45.0 <= score <= 85.0
+        assert 60.0 <= score <= 95.0
         results[name] = (score, details["_meta"])
 
     s2000 = results["2000 互联网泡沫 (情景)"]
