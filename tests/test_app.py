@@ -203,16 +203,16 @@ def test_factor_navigation_preserves_missing_readings(sources):
     assert table.loc[table["因子"] == "信用利差 (BAA10Y)", "读数"].item() == "—"
 
 
-def test_trend_chart_draws_v2_45_and_65_reference_lines(sources):
+def test_trend_chart_draws_v2_60_and_80_reference_lines(sources):
     profile = risk_history.scoring_profile(risk_model.DEFAULT_WEIGHTS, "baa10y_expanding")
-    risk_history.record_risk_score("VOO", 42.0, observation_date="2026-10-07", profile=profile)
-    risk_history.record_risk_score("VOO", 51.5, observation_date="2026-10-08", profile=profile)
+    risk_history.record_risk_score("VOO", 56.0, observation_date="2026-10-07", profile=profile)
+    risk_history.record_risk_score("VOO", 66.5, observation_date="2026-10-08", profile=profile)
     app = run_app()
     charts = [json.loads(chart.proto.spec) for chart in app.get("plotly_chart")]
     assert len(charts) == 3
     trend_chart = charts[1]
     hlines = {shape["y0"] for shape in trend_chart["layout"]["shapes"] if shape["y0"] == shape["y1"]}
-    assert hlines == {45, 65}
+    assert hlines == {60, 80}
 
 
 def test_crisis_stress_displays_stress_floor_info(sources):

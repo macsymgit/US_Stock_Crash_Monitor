@@ -360,8 +360,9 @@ elif page == "因子拆解":
         )
     with st.expander("评分口径与边界"):
         st.markdown(
-            "- **双轴与区间**：输出单一 0–100 总分，内部按脆弱度（过热，默认 40%）与危机压力（默认 60%）双轴合成；"
-            f"区间为 `<{risk_model.WARNING_SCORE}` 较低评分、`{risk_model.WARNING_SCORE}–<{risk_model.HIGH_RISK_SCORE}` "
+            "- **双轴与区间**：输出单一 0–100 总分，内部按脆弱度（过热，默认 40%）与危机压力（默认 60%）双轴合成，"
+            "再通过连续单调标尺将内部 45 / 65 校准档位无损映射至 "
+            f"`<{risk_model.WARNING_SCORE}` 较低评分、`{risk_model.WARNING_SCORE}–<{risk_model.HIGH_RISK_SCORE}` "
             f"风险累积、`≥{risk_model.HIGH_RISK_SCORE}` 高风险，面向长期定投。\n"
             "- **连续评分与信用锚点**：所有因子采用连续分段线性映射。信用利差优先采用 FRED `BAA10Y` 40 年扩展历史分位并融合 63 日扩阔速度；"
             "无完整历史时使用仓库内置 `baseline_history.json` 离线锚点。\n"
@@ -415,9 +416,10 @@ else:
             st.caption("18个月倒挂记忆：未发生倒挂")
 
     if meta["stress_floor_adjustment"] > 0:
+        cal_floor = risk_model.calibrate_score(meta["stress_floor"])
         st.info(
-            f"危机压力托底：压力轴 {meta['stress_score']:.1f}，总分下限 {meta['stress_floor']:.1f}"
-            "（估值与情绪不触发托底）"
+            f"危机压力托底：压力轴 {meta['stress_score']:.1f}，原始下限 {meta['stress_floor']:.1f}"
+            f"（映射后 {cal_floor:.1f}，估值与情绪不触发托底）"
         )
 
     price_section, contribution_section = st.columns([1.9, 1])
@@ -480,9 +482,9 @@ else:
                 else ""
             )
             st.caption(
-                f"加权 {meta['weighted']:.1f}{damping_note} "
-                f"+ 压力托底 {meta['stress_floor_adjustment']:.1f} "
-                f"- 封顶 {meta['cap_adjustment']:.1f} = {score:.1f}（四舍五入）"
+                f"原始分 {meta['raw_score']:.1f}（加权 {meta['weighted']:.1f}{damping_note} "
+                f"+ 压力托底 {meta['stress_floor_adjustment']:.1f} - 封顶 {meta['cap_adjustment']:.1f}）"
+                f"→ 60/80标尺映射 {score:.1f}"
             )
 
     trend_section, scenario_section = st.columns([1.5, 1])
@@ -516,7 +518,7 @@ else:
     with scenario_section, st.container(border=True, key="panel-insights"):
         st.subheader("读懂这一次评分")
         st.markdown(
-            "- 单一 0–100 总分由脆弱度（过热，40%）与危机压力（60%）双轴合成；45 / 65 档位面向长期定投。\n"
+            "- 单一 0–100 总分由脆弱度（过热，40%）与危机压力（60%）双轴合成，并单调映射至 60 / 80 档位（不损排序精度）。\n"
             "- 信用利差融合 40 年 `BAA10Y` 历史分位与 63 日扩阔速度；美债结合 18 个月倒挂记忆识别解挂压力。\n"
             "- 仅危机压力轴可触发托底；核心压力缺失时向中性先验 35 阻尼收敛，低分不代表安全。"
         )

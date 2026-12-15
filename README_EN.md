@@ -25,7 +25,7 @@ The score measures rule-based risk signals, not crash probability. Historical co
 
 ## Features
 
-- **Single score with internal dual axes.** The dashboard reports one headline 0 to 100 score built from internal **Fragility** (overheating, 40% default weight) and **Stress** (crisis pressure, 60% default weight) axes. Risk bands sit at `<45` (Low), `45–<65` (Building), and `≥65` (High) for long-term DCA pacing.
+- **Single score with internal dual axes.** The dashboard reports one headline 0 to 100 score built from internal **Fragility** (overheating, 40% default weight) and **Stress** (crisis pressure, 60% default weight) axes. A continuous monotonic scale maps the calibrated internal `45 / 65` thresholds onto `<60` (Low), `60–<80` (Building), and `≥80` (High) for long-term DCA pacing without losing ranking precision.
 - **Continuous piecewise-linear scoring.** Every factor maps continuously across breakpoints instead of jumping at hard thresholds.
 - **40-year BAA10Y credit history and widening speed.** Credit risk uses FRED `BAA10Y` expanding history from 1986 blended with its 63-trading-day change (65% level, 35% velocity). The 3-year FRED `BAMLH0A0HYM2` high-yield OAS is displayed as a non-scoring reference only.
 - **18-month Treasury inversion memory.** FRED `T10Y2Y` history checks whether the curve inverted below `-0.1%` within the past 18 months to separate post-inversion un-inversion from a benign flat curve.
@@ -34,7 +34,7 @@ The score measures rule-based risk signals, not crash probability. Historical co
 
 ## Interface
 
-The application uses a light research dashboard locked to **VOO (S&P 500 ETF)**. The top row displays the 0 to 100 headline score with 45 and 65 markers, weight coverage, and the primary driver card with Fragility, Stress, and 18-month inversion memory. The middle row pairs the price chart with the factor contribution breakdown. The bottom row shows the historical trend (with 45 and 65 reference lines), interpretation notes, and historical scenario comparisons. Weights, connections, and manual overrides live in the top **Model settings** popover, alongside dedicated factor and source views.
+The application uses a light research dashboard locked to **VOO (S&P 500 ETF)**. The top row displays the 0 to 100 headline score with 60 and 80 markers, weight coverage, and the primary driver card with Fragility, Stress, and 18-month inversion memory. The middle row pairs the price chart with the factor contribution breakdown. The bottom row shows the historical trend (with 60 and 80 reference lines), interpretation notes, and historical scenario comparisons. Weights, connections, and manual overrides live in the top **Model settings** popover, alongside dedicated factor and source views.
 
 ![VOO light dashboard with labeled test fixtures](main.png)
 
@@ -58,7 +58,7 @@ Configure `FRED_API_KEY` for full mode by copying `.env.example` to `.env` and a
 ## What changed in v2.0
 
 - **Internal Fragility and Stress axes.** Buffett, Shiller, technical overheating, and sentiment greed feed Fragility (40% default). `BAA10Y` credit, Treasury spread, technical breakdown, and sentiment fear feed Stress (60% default).
-- **Long-term DCA bands.** Display thresholds and trend reference lines moved from `60 / 80` to `45 / 65`.
+- **Monotonic 60 / 80 scale.** Internal calibrated DCA thresholds (`45 / 65`) map monotonically onto familiar `60 / 80` bands and trend reference lines with zero loss in ranking accuracy.
 - **Continuous scoring and stress-only floor.** Replaced step cliffs, resonance boosts, and single-factor valuation redlines. A floor (`0.90 × Stress`) applies only when Stress coverage is at least 50% and credit is present. Valuation and greed never trigger a floor.
 - **Damped missing-factor handling.** Missing weights converge at 50% damping toward a neutral prior of `35` instead of amplifying remaining factors. Missing `BAA10Y` credit disables the stress floor and displays an explicit warning.
 - **40-year `BAA10Y` credit signal.** Replaced FRED's 3-year truncated `BAMLH0A0HYM2` percentile with expanding `BAA10Y` history since 1986 plus 63-day widening velocity. Three-year HY OAS stays visible on the Sources page as a non-scoring reference.
@@ -85,7 +85,7 @@ Third-party sites may rate-limit requests, block traffic, or change markup. Mark
 
 Adjust weights in the top **Model settings** popover. Weights normalize automatically, setting a slider to zero disables that factor, and setting all sliders to zero restores defaults.
 
-Default weights: Buffett 10%, Shiller 15%, Credit (`BAA10Y`) 25%, Treasury spread 20%, Technical 20%, Sentiment 10% (25% total valuation; 40% Fragility and 60% Stress). Risk bands are `<45`, `45–<65`, and `≥65`.
+Default weights: Buffett 10%, Shiller 15%, Credit (`BAA10Y`) 25%, Treasury spread 20%, Technical 20%, Sentiment 10% (25% total valuation; 40% Fragility and 60% Stress). Risk bands are `<60`, `60–<80`, and `≥80` (monotonically mapped from internal `45 / 65` thresholds).
 
 Only runs with live market data, complete enabled factors, and no manual overrides write to `risk_history.csv`. Automatic fallback sources count as valid automatic recovery and still save history; stale readings trigger a warning without blocking the view. Records isolate by asset, observation date, model version, normalized weights, and credit method (`baa10y_expanding` or `baa10y_baseline`).
 
