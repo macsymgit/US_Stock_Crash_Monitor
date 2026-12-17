@@ -1,23 +1,39 @@
 # -*- coding: utf-8 -*-
-"""外部数据获取：带超时、TLS验证、代理隔离和独立的收益率降级链。
+"""外部数据获取：带超时、TLS验证、代理隔离、结构化观测日期与多级降级链。
 
 ETF与宏观数据分开缓存（由app.py管理），独立宏观数据源并发请求。
-失败项value=None，演示行情明确标记。历史持久化由risk_history.py负责。
+失败项value=None，演示行情明确标记；所有返回项均携带结构化 ISO as_of 与过期检测支持。
+历史持久化由risk_history.py负责。
 """
 
-import re
-import json
-import ssl
-import urllib.request
-from urllib.parse import urlencode, urlsplit
-from html import unescape
+from __future__ import annotations
+
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar, copy_context
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+from html import unescape
+import json
+from pathlib import Path
+import re
+import ssl
 from threading import RLock
+from urllib.parse import urlencode, urlsplit
+import urllib.request
 
 import numpy as np
 import pandas as pd
+
+BASELINE_FILE = Path(__file__).with_name("baseline_history.json")
+
+STALENESS_DAYS = {
+    "market": 7,
+    "credit": 7,
+    "us10y": 7,
+    "us2y": 7,
+    "fear_greed": 7,
+    "shiller": 65,
+    "buffett": 180,
+}
 
 
 def generate_mock_market(ticker="VOO", seed=42):
@@ -44,7 +60,7 @@ def generate_mock_market(ticker="VOO", seed=42):
 
 
 # ----------------------------------------------------------------------------
-# 全局网络配置
+# 全局网络配置与边界解析工具
 # ----------------------------------------------------------------------------
 _SSL_CTX = ssl.create_default_context()
 
@@ -68,6 +84,66 @@ def set_proxy(proxy_url):
             raise ValueError("代理地址需为 http:// 或 https:// 开头的完整地址")
         parsed.port  # 校验端口格式。
     _PROXY.set(proxy_url or None)
+
+
+def _today_iso() -> str:
+    return datetime.now(timezone.utc).date().isoformat()
+
+
+def _iso_date(raw) -> str | None:
+    """将各类外部日期/时间戳规范为 ISO YYYY-MM-DD 字符串，不可解析时返回 None。"""
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        return raw.date().isoformat()
+    if isinstance(raw, date):
+        return raw.isoformat()
+    if isinstance(raw, (int, float)) and np.isfinite(raw):
+        ts = float(raw)
+        if ts > 1e11:
+            ts /= 1000.0
+        try:
+            return datetime.fromtimestamp(ts, tz=timezone.utc).date().isoformat()
+        except (OSError, OverflowError, ValueError):
+            return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    match = re.search(r"(\d{4}-\d{2}-\d{2})", text)
+    if match:
+        try:
+            return date.fromisoformat(match.group(1)).isoformat()
+        except ValueError:
+            return None
+    if re.fullmatch(r"\d+(?:\.\d+)?", text):
+        return _iso_date(float(text))
+    return None
+
+
+def check_staleness(item, max_age_days, today=None) -> tuple[bool, int | None]:
+    """检查数据项是否超过最大允许天数，返回 (is_stale, age_days)。"""
+    if not isinstance(item, dict):
+        return False, None
+    as_of = _iso_date(item.get("as_of"))
+    if as_of is None:
+        return False, None
+    obs_day = date.fromisoformat(as_of)
+    if today is None:
+        ref_day = datetime.now(timezone.utc).date()
+    elif isinstance(today, datetime):
+        ref_day = today.date()
+    elif isinstance(today, date):
+        ref_day = today
+    else:
+        parsed = _iso_date(today)
+        ref_day = date.fromisoformat(parsed) if parsed else datetime.now(timezone.utc).date()
+    age_days = (ref_day - obs_day).days
+    return age_days > max_age_days, age_days
+
+
+def _load_baseline_file(path=None) -> dict:
+    target = Path(path) if path is not None else BASELINE_FILE
+    return json.loads(target.read_text(encoding="utf-8"))
 
 
 def _safe_error(error):
@@ -135,17 +211,14 @@ def _http_get(url, headers=None, timeout=15, impersonate=None):
 
 
 # ============================================================================
-# 1. FRED (美联储圣路易斯分行) —— GDP / 美股总市值 / 备选国债收益率
-#    注意: fred.stlouisfed.org (网页/CSV) 国内被墙,
-#          但 api.stlouisfed.org (官方API) 可达, 需免费 API key。
-#    申请: https://fred.stlouisfed.org/docs/api/api_key.html (免费, 秒批)
+# 1. FRED (美联储圣路易斯分行) —— BAA10Y / T10Y2Y / GDP / 备选国债收益率
 # ============================================================================
 _FRED_BASE = "https://api.stlouisfed.org/fred/series/observations"
 
 
 def _fred_latest(series_id, api_key, limit=8):
     """
-    取 FRED 某序列最近若干条观测, 返回最新非空 float 值。
+    取 FRED 某序列最近若干条观测, 返回最新非空 (float, date_iso)。
     GDP 等低频序列最新点可能是 '.', 故取最近 limit 条找最新有效值。
     """
     url = (
@@ -175,18 +248,51 @@ def get_fred_gdp(api_key):
     美国名义 GDP (FRED 序列 GDP, 单位: 十亿美元, 季度, 已年化)。
     返回 (gdp_trillion, '2025-Q2 (FRED)')
     """
-    val, date = _fred_latest("GDP", api_key)
-    return val / 1000.0, f"{date} (FRED)"  # 十亿 -> 万亿
+    val, obs_date = _fred_latest("GDP", api_key)
+    return val / 1000.0, f"{obs_date} (FRED)"  # 十亿 -> 万亿
 
 
-def get_fred_hy_spread(api_key, hist_years=5):
+def get_fred_baa10y(api_key, start_date="1986-01-01"):
+    """
+    Moody's Baa 企业债与 10Y 美债信用利差 (FRED 序列 BAA10Y, 单位: %, 日频)。
+    拉取自 1986 年起的完整扩展历史，不做短期窗口截断。
+    返回 (current_val, history_list, change_63d, as_of_iso, source_str)。
+    """
+    url = (
+        _FRED_BASE
+        + "?"
+        + urlencode(
+            {
+                "series_id": "BAA10Y",
+                "api_key": api_key,
+                "file_type": "json",
+                "sort_order": "asc",
+                "observation_start": start_date,
+            }
+        )
+    )
+    raw = _http_get(url, timeout=25)
+    data = json.loads(raw)
+    rows = []
+    for obs in data.get("observations", []):
+        v = obs.get("value", ".")
+        if v not in (".", "", None):
+            rows.append((_iso_date(obs.get("date")), _value(v, 0)))
+    if not rows:
+        raise ValueError("FRED BAA10Y 信用利差无数据")
+    as_of, current = rows[-1]
+    history = [val for _, val in rows]
+    change_63d = round(current - rows[-64][1], 4) if len(rows) > 63 else None
+    return current, history, change_63d, as_of, f"{as_of} (FRED BAA10Y)"
+
+
+def get_fred_hy_spread(api_key, hist_years=3):
     """
     高收益债信用利差 (FRED 序列 BAMLH0A0HYM2, 单位: %, 日频)。
+    v2.0 起仅作为参考展示，不再以短期分位进入主模型评分。
     返回 (current_value, history_list, source)。
-    history_list 为最近 hist_years 年的历史利差, 用于分位数计算。
-    这是与股市自身指标正交的"聪明钱"信用信号, 崩盘前常领先1-2个月扩大。
     """
-    limit = hist_years * 260 + 20  # 每年约260个交易日
+    limit = hist_years * 260 + 20
     url = (
         _FRED_BASE
         + "?"
@@ -212,8 +318,50 @@ def get_fred_hy_spread(api_key, hist_years=5):
             vals.append((_value(v, 0), obs.get("date", "")))
     if not vals:
         raise ValueError("FRED 高收益债利差无数据")
-    current, date = vals[0]
-    return current, [value for value, _ in vals], f"{date} (FRED)"
+    current, obs_date = vals[0]
+    return current, [value for value, _ in vals], f"{obs_date} (FRED)"
+
+
+def get_fred_t10y2y_memory(api_key):
+    """
+    拉取近 24 个月 FRED T10Y2Y，检测近 18 个月 (378 个交易日) 内是否出现深度倒挂 (< -0.1%)。
+    返回结构化 dict，含 inverted_within_18m / last_inverted_date / as_of / source。
+    """
+    start = (pd.Timestamp.now(tz="UTC") - pd.DateOffset(months=24)).date().isoformat()
+    url = (
+        _FRED_BASE
+        + "?"
+        + urlencode(
+            {
+                "series_id": "T10Y2Y",
+                "api_key": api_key,
+                "file_type": "json",
+                "sort_order": "asc",
+                "observation_start": start,
+            }
+        )
+    )
+    raw = _http_get(url)
+    data = json.loads(raw)
+    rows = []
+    for obs in data.get("observations", []):
+        v = obs.get("value", ".")
+        if v not in (".", "", None):
+            rows.append((_iso_date(obs.get("date")), _value(v)))
+    if not rows:
+        raise ValueError("FRED T10Y2Y 无有效观测值")
+    trailing = rows[-378:]
+    inverted_dates = [d for d, val in trailing if val < -0.1]
+    all_inverted = [d for d, val in rows if val < -0.1]
+    as_of = rows[-1][0]
+    return {
+        "ok": True,
+        "inverted_within_18m": bool(inverted_dates),
+        "last_inverted_date": all_inverted[-1] if all_inverted else None,
+        "as_of": as_of,
+        "source": "FRED T10Y2Y (近18个月)",
+        "is_fallback": False,
+    }
 
 
 def get_fred_market_cap(api_key):
@@ -222,14 +370,14 @@ def get_fred_market_cap(api_key):
     此序列仅覆盖非金融公司权益，不能视为全部上市公司总市值。
     返回 (marketcap_trillion, date)，仅用于显式标注的代理指标。
     """
-    val, date = _fred_latest("NCBEILQ027S", api_key)
-    return val / 1e6, f"{date} (FRED)"  # 百万 -> 万亿
+    val, obs_date = _fred_latest("NCBEILQ027S", api_key)
+    return val / 1e6, f"{obs_date} (FRED)"  # 百万 -> 万亿
 
 
 def get_fred_dgs(api_key):
     """
     FRED 国债收益率 DGS2 / DGS10 (日度, %)。
-    返回 (dgs2, dgs10, date)。用作 CNBC/yfinance 的备用。
+    返回 (dgs2, dgs10, source)。用作 CNBC/yfinance 的备用。
     """
     v2, d2 = _fred_latest("DGS2", api_key)
     v10, d10 = _fred_latest("DGS10", api_key)
@@ -241,8 +389,8 @@ def get_fred_dgs(api_key):
 # ============================================================================
 def get_cnbc_yield(symbol="US2Y"):
     """
-    CNBC 实时 2年期美债收益率 (%)。国内直连稳定。
-    返回 (yield_2y_float, 'CNBC 实时')
+    CNBC 实时美债收益率 (%)。国内直连稳定。
+    返回 (yield_float, 'CNBC US2Y')
     """
     url = (
         "https://quote.cnbc.com/quote-html-webservice/restQuote/"
@@ -289,7 +437,7 @@ def get_eastmoney_treasury():
 
 
 # ============================================================================
-# 4. Multpl —— 席勒市盈率 Shiller PE (CAPE)
+# 4. Multpl —— 席勒市盈率 Shiller PE (CAPE) 及基线价格缩放备用
 # ============================================================================
 def get_shiller_pe():
     """
@@ -301,7 +449,6 @@ def get_shiller_pe():
     html = raw.decode("utf-8", errors="ignore")
     text = _page_text(html)
 
-    # 主方案: 匹配 "Current Shiller PE Ratio is <b>XX.XX</b>" 之类的结构
     m = re.search(r"Current Shiller PE Ratio[^0-9]*?(\d+\.?\d*)", text, re.I)
     if m:
         return _value(m.group(1), 1, 150), "multpl.com"
@@ -322,27 +469,34 @@ def get_gurufocus_shiller_pe():
     return _value(m.group(1), 1, 150), "gurufocus.com"
 
 
+def get_shiller_baseline_scaled(baseline=None):
+    """
+    Multpl 不可用时，使用 baseline_history.json 中的 Shiller CAPE 基线按最新 S&P 500 (^GSPC)
+    收盘价等比缩放估算当期 CAPE。返回 (est_cape, base_as_of, source)。
+    """
+    base = baseline if baseline is not None else _load_baseline_file()
+    cfg = base.get("shiller_cape") or {}
+    base_cape = _value(cfg.get("cape"), 1, 150)
+    base_price = _value(cfg.get("sp500_price"), 1)
+    base_as_of = _iso_date(cfg.get("as_of"))
+    sp500_close, _ = _get_yf_latest_close("^GSPC")
+    est_cape = _value(base_cape * (sp500_close / base_price), 1, 150)
+    label = base_as_of or "基线"
+    return round(est_cape, 2), base_as_of, f"Shiller基线价格估算 ({label}基准)"
+
+
 # ============================================================================
-# 4.5 GuruFocus —— 巴菲特指标 (Buffett Indicator, 总市值/GDP)
-#     业界标准口径, 免key。Cloudflare按TLS指纹对urllib返回403, 需浏览器指纹。
-#     口径: 上市公司总市值 / GDP (基于Wilshire5000全市场)。
+# 4.5 GuruFocus —— 巴菲特指标 (Buffett Indicator, 总市值/GDP) 及 W5000/GDP 备用
 # ============================================================================
 def get_buffett_indicator():
     """
     从 gurufocus.com 抓取最新巴菲特指标 (%)。
-    页面含 "Total Market Cap ... XX.X% ... GDP" 结构。
     返回 (buffett_pct, total_market_cap_trillion_or_None, source)。
-
-    注: gurufocus 给出两个口径:
-        - 232.9% 类: 基于当前GDP (TMC/GDP)
-        - 192.9% 类: 基于预测GDP (修正版)
-    本函数取第一个 (TMC/GDP 当前值), 与历史 2000/2008/2021 阈值口径一致。
     """
     url = "https://www.gurufocus.com/stock-market-valuations.php"
     raw = _http_get(url, timeout=20, impersonate="chrome")
     html = _page_text(raw.decode("utf-8", errors="ignore"))
 
-    # 匹配 "Total Market ... XX.X% ..." 结构
     m = re.search(
         r"(?:total\s+market\s+cap(?:italization)?|ratio\s+of\s+(?:the\s+)?total\s+market)[^%]{0,200}?(\d+(?:\.\d+)?)\s*%",
         html,
@@ -353,6 +507,24 @@ def get_buffett_indicator():
 
     buffett_pct = _value(m.group(1), 1, 1000)
     return buffett_pct, None, "gurufocus.com"
+
+
+def get_buffett_w5000_gdp(fred_api_key):
+    """
+    巴菲特指标自动评分备用：Wilshire 5000 (^W5000, 点数≈十亿美元市值) / FRED 名义 GDP (十亿美元) × 100%。
+    返回 (buffett_pct, as_of_iso, source_str)。
+    """
+    if not fred_api_key:
+        raise ValueError("缺少 FRED_API_KEY，无法计算 Wilshire 5000 / GDP")
+    w5000_close, w5000_date = _get_yf_latest_close("^W5000")
+    gdp_trillion, gdp_source = get_fred_gdp(fred_api_key)
+    gdp_date = _iso_date(gdp_source)
+    gdp_billion = _value(gdp_trillion, 0.01) * 1000.0
+    ratio = _value(w5000_close / gdp_billion * 100.0, 1, 1000)
+    dates = [d for d in (w5000_date, gdp_date) if d]
+    as_of = min(dates) if dates else None
+    source_date = gdp_date or gdp_source
+    return round(ratio, 2), as_of, f"Wilshire 5000 / FRED GDP ({source_date})"
 
 
 # ============================================================================
@@ -375,8 +547,23 @@ def get_fear_greed():
 
 
 # ============================================================================
-# 6. yfinance —— 股价 / 200日均线 / 10Y美债收益率
+# 6. yfinance —— 股价 / 200日均线 / 10Y美债收益率 / 指数收盘价
 # ============================================================================
+def _get_yf_latest_close(symbol):
+    """通过 yfinance 获取指数/标的最近一个有效交易日收盘价及 ISO 日期。"""
+    import yfinance as yf
+
+    with _YF_LOCK:
+        yf.set_config(proxy=_PROXY.get())
+        frame = yf.Ticker(symbol).history(period="10d", timeout=12)
+    if frame.empty or "Close" not in frame:
+        raise ValueError(f"yfinance {symbol} 行情为空")
+    closes = frame["Close"].replace([np.inf, -np.inf], np.nan).dropna()
+    if closes.empty:
+        raise ValueError(f"yfinance {symbol} 无有效收盘价")
+    return _value(closes.iloc[-1], 0.01), closes.index[-1].date().isoformat()
+
+
 def get_market_data_yf(ticker="VOO", include_treasury=True):
     """
     获取 ETF 历史行情 + 200日均线 + 10Y美债收益率(^TNX)。
@@ -399,7 +586,6 @@ def get_market_data_yf(ticker="VOO", include_treasury=True):
     df["SMA_200"] = df["Close"].rolling(window=200).mean()
     sma_200 = _value(df["SMA_200"].iloc[-1], 0.01)
 
-    # 10Y 美债收益率
     us_10y = None
     if include_treasury:
         try:
@@ -411,7 +597,7 @@ def get_market_data_yf(ticker="VOO", include_treasury=True):
 
 
 # ============================================================================
-# 聚合: 一键获取全部自动数据 (带降级)
+# 聚合: 一键获取全部自动数据 (带降级与结构化 as_of)
 # ============================================================================
 def get_yf_us10y():
     import yfinance as yf
@@ -426,7 +612,34 @@ def get_yf_us10y():
 
 
 def _failed(error):
-    return {"ok": False, "value": None, "error": _safe_error(error)}
+    return {"ok": False, "value": None, "as_of": None, "error": _safe_error(error)}
+
+
+def _extract_treasury_as_of(key, source):
+    if key == "us2y":
+        match = re.search(r"2Y\s+(\d{4}-\d{2}-\d{2})", str(source))
+        if match:
+            return match.group(1)
+    elif key == "us10y":
+        match = re.search(r"10Y\s+(\d{4}-\d{2}-\d{2})", str(source))
+        if match:
+            return match.group(1)
+    return _iso_date(source)
+
+
+def _yield_history_from_baseline(baseline=None):
+    base = baseline if baseline is not None else _load_baseline_file()
+    yc = base.get("yield_curve") or {}
+    if "inverted_within_18m" not in yc:
+        raise ValueError("baseline_history.json 缺少 yield_curve.inverted_within_18m")
+    return {
+        "ok": True,
+        "inverted_within_18m": bool(yc["inverted_within_18m"]),
+        "last_inverted_date": _iso_date(yc.get("last_inverted_date")),
+        "as_of": _iso_date(yc.get("as_of")),
+        "source": f"内置基线 ({yc.get('source', 'FRED T10Y2Y')})",
+        "is_fallback": True,
+    }
 
 
 def fetch_market_data(ticker="VOO", proxy=None):
@@ -462,86 +675,197 @@ def fetch_market_data(ticker="VOO", proxy=None):
 
 
 def _fetch_treasury(fred_api_key):
-    """两个期限独立检查；任一期限缺失都执行备用链。"""
+    """两个期限独立检查，任一期限缺失都执行备用链；同时返回 18 个月倒挂记忆。"""
     results = {}
-    for key, getter in (("us10y", get_yf_us10y), ("us2y", get_cnbc_us2y)):
-        try:
-            value, source = getter()
-            results[key] = {"ok": True, "value": _value(value, -5, 30), "source": source}
-        except Exception as error:
-            results[key] = _failed(error)
+    try:
+        value, source = get_yf_us10y()
+        results["us10y"] = {
+            "ok": True,
+            "value": _value(value, -5, 30),
+            "source": source,
+            "as_of": _iso_date(source),
+        }
+    except Exception as error:
+        results["us10y"] = _failed(error)
+
+    try:
+        value, source = get_cnbc_us2y()
+        results["us2y"] = {
+            "ok": True,
+            "value": _value(value, -5, 30),
+            "source": source,
+            "as_of": _today_iso(),
+        }
+    except Exception as error:
+        results["us2y"] = _failed(error)
+
     if not results["us10y"]["ok"]:
         try:
             value, source = get_cnbc_yield("US10Y")
-            results["us10y"] = {"ok": True, "value": value, "source": source}
+            results["us10y"] = {
+                "ok": True,
+                "value": _value(value, -5, 30),
+                "source": source,
+                "as_of": _today_iso(),
+            }
         except Exception as error:
             results["us10y"] = _failed(error)
-    if all(item["ok"] for item in results.values()):
-        return results
-    backups = [get_eastmoney_treasury]
+
+    if not all(results[k]["ok"] for k in ("us10y", "us2y")):
+        backups = [get_eastmoney_treasury]
+        if fred_api_key:
+            backups.append(lambda: get_fred_dgs(fred_api_key))
+        for getter in backups:
+            try:
+                values = getter()
+                v2, v10, source = values[0], values[1], values[-1]
+                for key, value in (("us2y", v2), ("us10y", v10)):
+                    if not results[key]["ok"]:
+                        results[key] = {
+                            "ok": True,
+                            "value": _value(value, -5, 30),
+                            "source": source,
+                            "as_of": _extract_treasury_as_of(key, source),
+                        }
+                if all(results[k]["ok"] for k in ("us10y", "us2y")):
+                    break
+            except Exception as error:
+                for key in ("us10y", "us2y"):
+                    if not results[key]["ok"]:
+                        results[key]["error"] += "; " + _safe_error(error)
+
+    # 18 个月倒挂记忆：优先 FRED T10Y2Y，无 key 或失败时回退内置基线。
+    yield_history = None
     if fred_api_key:
-        backups.append(lambda: get_fred_dgs(fred_api_key))
-    for getter in backups:
         try:
-            values = getter()
-            v2, v10, source = values[0], values[1], values[-1]
-            for key, value in (("us2y", v2), ("us10y", v10)):
-                if not results[key]["ok"]:
-                    results[key] = {"ok": True, "value": _value(value, -5, 30), "source": source}
-            if all(item["ok"] for item in results.values()):
-                break
+            yield_history = get_fred_t10y2y_memory(fred_api_key)
+        except Exception:
+            yield_history = None
+    if yield_history is None:
+        try:
+            yield_history = _yield_history_from_baseline()
         except Exception as error:
-            for item in results.values():
-                if not item["ok"]:
-                    item["error"] += "; " + _safe_error(error)
+            yield_history = _failed(error)
+            yield_history["inverted_within_18m"] = None
+    results["yield_history"] = yield_history
     return results
 
 
 def _fetch_buffett(fred_api_key):
     try:
         value, _, source = get_buffett_indicator()
-        return {"buffett": {"ok": True, "value": _value(value, 1), "source": source}}
-    except Exception as error:
-        result = {"buffett": _failed(error)}
+        return {
+            "buffett": {
+                "ok": True,
+                "value": _value(value, 1),
+                "source": source,
+                "as_of": _today_iso(),
+                "is_fallback": False,
+            }
+        }
+    except Exception as primary_error:
+        result = {"buffett": _failed(primary_error)}
+
     if fred_api_key:
+        try:
+            value, as_of, source = get_buffett_w5000_gdp(fred_api_key)
+            return {
+                "buffett": {
+                    "ok": True,
+                    "value": _value(value, 1),
+                    "source": source,
+                    "as_of": as_of,
+                    "is_fallback": True,
+                }
+            }
+        except Exception as w5000_error:
+            result["buffett"]["error"] += "; " + _safe_error(w5000_error)
+
+        # 仅当 Wilshire 5000 / GDP 备用也失败时，保留非金融企业权益/GDP 作为非评分参考。
         try:
             gdp, gdp_source = get_fred_gdp(fred_api_key)
             cap, cap_source = get_fred_market_cap(fred_api_key)
             if gdp_source.split()[0] != cap_source.split()[0]:
                 raise ValueError("FRED权益和GDP季度不一致，不能计算代理比值")
-            # NCBEILQ027S不是上市总市值。代理值仅展示，不送入巴菲特评分。
             result["buffett_proxy"] = {
                 "ok": True,
                 "value": cap / _value(gdp, 0.01) * 100,
+                "as_of": _iso_date(cap_source),
                 "source": f"非金融公司权益/GDP ({cap_source})",
+                "reference_only": True,
             }
-        except Exception as error:
-            result["buffett"]["error"] += "; " + _safe_error(error)
+        except Exception as proxy_error:
+            result["buffett"]["error"] += "; " + _safe_error(proxy_error)
+
     return result
 
 
 def _fetch_credit(fred_api_key):
     if not fred_api_key:
-        return {"credit": _failed("未提供FRED key")}
+        return {"credit": _failed("未提供 FRED_API_KEY（完整模式必需）")}
+
+    result = {}
     try:
-        value, history, source = get_fred_hy_spread(fred_api_key)
-        return {
-            "credit": {"ok": True, "value": _value(value, 0), "history": history, "source": source}
+        current, history, change_63d, as_of, source = get_fred_baa10y(fred_api_key)
+        result["credit"] = {
+            "ok": True,
+            "value": _value(current, 0),
+            "history": history,
+            "change_63d": change_63d,
+            "series": "baa10y",
+            "as_of": as_of,
+            "source": source,
         }
     except Exception as error:
-        return {"credit": _failed(error)}
+        result["credit"] = _failed(error)
+
+    # 可选参考项：高收益债 OAS 仅用于展示对比，不送入主模型短期分位评分。
+    try:
+        hy_val, _, hy_source = get_fred_hy_spread(fred_api_key, hist_years=3)
+        result["hy_oas_ref"] = {
+            "ok": True,
+            "value": _value(hy_val, 0),
+            "as_of": _iso_date(hy_source),
+            "source": f"{hy_source} (仅供参考，不参与评分)",
+            "reference_only": True,
+        }
+    except Exception:
+        pass
+
+    return result
 
 
 def _fetch_shiller():
-    """multpl → gurufocus 备用链。"""
+    """multpl → gurufocus 实时读数 → 基线价格估算。"""
     errors = []
     for getter in (get_shiller_pe, get_gurufocus_shiller_pe):
         try:
             value, source = getter()
-            return {"shiller": {"ok": True, "value": _value(value, 1, 150), "source": source}}
+            return {
+                "shiller": {
+                    "ok": True,
+                    "value": _value(value, 1, 150),
+                    "source": source,
+                    "as_of": _today_iso(),
+                    "is_fallback": False,
+                }
+            }
         except Exception as error:
             errors.append(_safe_error(error))
-    return {"shiller": _failed("; ".join(errors))}
+    try:
+        est_cape, base_as_of, source = get_shiller_baseline_scaled()
+        return {
+            "shiller": {
+                "ok": True,
+                "value": _value(est_cape, 1, 150),
+                "source": source,
+                "as_of": base_as_of,
+                "is_fallback": True,
+            }
+        }
+    except Exception as fallback_error:
+        errors.append(_safe_error(fallback_error))
+        return {"shiller": _failed("; ".join(errors))}
 
 
 def _fetch_sentiment():
@@ -553,7 +877,7 @@ def _fetch_sentiment():
                 "value": score,
                 "rating": rating,
                 "source": f"CNN ({rating})",
-                "as_of": timestamp,
+                "as_of": _iso_date(timestamp),
             }
         }
     except Exception as error:
@@ -596,7 +920,6 @@ def fetch_all(ticker="VOO", fred_api_key=None, proxy=None, include_macro=True):
 
 if __name__ == "__main__":
     import os
-    from pathlib import Path
     from dotenv import load_dotenv
 
     load_dotenv(Path(__file__).with_name(".env"))
@@ -605,7 +928,7 @@ if __name__ == "__main__":
         if not isinstance(item, dict):
             continue
         if item.get("ok"):
-            value = item.get("price", item.get("value"))
-            print(f"[OK] {name}: {value} ({item.get('source', '')})")
+            value = item.get("price", item.get("value", item.get("inverted_within_18m")))
+            print(f"[OK] {name}: {value} | as_of={item.get('as_of')} ({item.get('source', '')})")
         else:
             print(f"[--] {name}: {item.get('error', '')}")

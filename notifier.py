@@ -70,24 +70,28 @@ def format_message(score, details, market, notes=()):
                 f" · 贡献 {contributions[key]:.1f}（权重 {meta['effective_weights'][key]:.0%}）"
             )
 
+    axes = [
+        f"{label} {meta[key]:.1f}"
+        for label, key in (("脆弱性轴", "fragility_score"), ("压力轴", "stress_score"))
+        if meta.get(key) is not None
+    ]
+    if axes:
+        lines += ["", " · ".join(axes)]
     adjustments = []
-    if meta.get("redline_adjustment"):
-        adjustments.append(
-            f"红线托底 +{meta['redline_adjustment']:.1f}"
-            f"（{meta['max_factor']} {meta['max_score']:.0f}分）"
-        )
-    if meta["boost"]:
-        adjustments.append(f"共振加分 +{meta['boost']}（{meta['extreme_count']}个因子≥80）")
-    if meta.get("cap_adjustment"):
+    if meta.get("stress_floor_adjustment", 0) > 0.05:
+        adjustments.append(f"压力托底 +{meta['stress_floor_adjustment']:.1f}")
+    if meta.get("missing_anchor_adjustment", 0) > 0.05:
+        adjustments.append(f"缺失阻尼 {meta['missing_anchor_adjustment']:.1f}")
+    if meta.get("cap_adjustment", 0) > 0.05:
         adjustments.append(f"封顶 -{meta['cap_adjustment']:.1f}")
     if adjustments:
-        lines += ["", "调整：" + " / ".join(adjustments)]
+        lines.append("调整：" + " / ".join(adjustments))
 
     lines.append("")
     if contributions:
         lines.append(f"主要驱动：{risk_model.FACTOR_META[order[0]]['name']}")
     if market.get("is_mock"):
-        lines.append("VOO行情获取失败，均线乖离未计分")
+        lines.append("VOO行情获取失败，趋势与乖离未计分")
     if meta["missing_factors"]:
         names = "、".join(risk_model.FACTOR_META[k]["name"] for k in meta["missing_factors"])
         lines.append(f"缺失：{names}（暂定评分，未写入历史）")
@@ -105,15 +109,15 @@ def scan():
         for key, item in data.items()
         if key != "market" and isinstance(item, dict)
     }
-    hy_history = data.get("credit", {}).get("history")
+    context = risk_model.history_context(data)
     weights = risk_model.DEFAULT_WEIGHTS
     score, details = risk_model.calculate_risk(
-        risk_model.build_factor_inputs(readings, market), weights, hy_history=hy_history
+        risk_model.build_factor_inputs(readings, market), weights, **context
     )
     notes = []
     complete = not market.get("is_mock", True) and details["_meta"]["coverage"] >= 0.999999
     if complete and score is not None:
-        profile = risk_history.scoring_profile(weights, risk_model.credit_method(hy_history))
+        profile = risk_history.scoring_profile(weights, risk_model.credit_method(context["credit_history"]))
         try:
             risk_history.record_risk_score(
                 TICKER, score, observation_date=market["as_of"], profile=profile

@@ -43,7 +43,7 @@ MARKET = {"is_mock": False, "as_of": "2026-11-13"}
 HIGH = {
     "buffett": 220,
     "shiller": 44,
-    "hy_oas": 7,
+    "baa10y": 7,
     "us_10y": 4.5,
     "us_2y": 4.0,
     "price": 90,
@@ -53,7 +53,7 @@ HIGH = {
 LOW = {
     "buffett": 90,
     "shiller": 15,
-    "hy_oas": 2,
+    "baa10y": 2,
     "us_10y": 4.5,
     "us_2y": 4.0,
     "price": 100,
@@ -85,10 +85,10 @@ def test_low_score_has_no_warning():
 
 def test_missing_and_mock_are_flagged_provisional():
     _, text = message(
-        {**LOW, "hy_oas": None, "price": None, "sma200": None},
+        {**LOW, "baa10y": None, "price": None, "sma200": None},
         market={"is_mock": True, "as_of": None},
     )
-    assert "缺失：信用利差、均线乖离（暂定评分，未写入历史）" in text
+    assert "缺失：信用利差 (BAA10Y)、趋势与乖离（暂定评分，未写入历史）" in text
     assert "VOO行情获取失败" in text
     assert "演示行情" in text
 
@@ -122,10 +122,10 @@ def fetched(monkeypatch, tmp_path):
 def test_scan_records_complete_reading(fetched):
     text = notifier.scan()
     # 与仪表盘默认权重的趋势共用同一profile。
-    profile = risk_history.scoring_profile(risk_model.DEFAULT_WEIGHTS, "absolute")
+    profile = risk_history.scoring_profile(risk_model.DEFAULT_WEIGHTS, "baa10y_baseline")
     rows = risk_history.load_risk_history("VOO", profile=profile)
     assert list(rows["date"].astype(str)) == ["2026-11-13"]
-    assert "缺失" not in text and "均线乖离" in text
+    assert "缺失：" not in text and "趋势与乖离" in text
 
 
 def test_scan_with_missing_reading_is_not_recorded(fetched):
